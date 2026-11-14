@@ -1,0 +1,19 @@
+@echo off
+rem Builds out\d3d12.dll (x64) with the Visual Studio C++ tools.
+setlocal
+cd /d "%~dp0"
+
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+if not defined VSDIR (
+    echo Visual Studio with the C++ x64 tools was not found.
+    exit /b 1
+)
+call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+
+if not exist out mkdir out
+ml64 /nologo /c /Fo out\stubs.obj src\stubs.asm || exit /b 1
+cl /nologo /O2 /MT /W4 /EHsc /GS /DUNICODE /D_UNICODE /Fo:out\ /c src\dllmain.cpp || exit /b 1
+link /nologo /DLL /MACHINE:X64 /DEF:src\exports.def /OUT:out\d3d12.dll out\dllmain.obj out\stubs.obj kernel32.lib user32.lib || exit /b 1
+copy /y AnnoDescriptorFix.ini out\ >nul
+echo Built out\d3d12.dll

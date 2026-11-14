@@ -1,0 +1,24 @@
+; Same export names and ordinals as System32\d3d12.dll (Windows 11 26100/26200).
+; Anno1800.exe delay-imports D3D12CreateDevice by ordinal 101 and D3D12SerializeRootSignature by name.
+LIBRARY d3d12
+EXPORTS
+    Stub_Ordinal99                                                                   @99 NONAME
+    SetAppCompatStringPointer = Stub_SetAppCompatStringPointer                       @100
+    D3D12CreateDevice = Proxy_D3D12CreateDevice                                      @101
+    D3D12GetDebugInterface = Stub_D3D12GetDebugInterface                             @102
+    D3D12CoreCreateLayeredDevice = Stub_D3D12CoreCreateLayeredDevice                 @103
+    D3D12CoreGetLayeredDeviceSize = Stub_D3D12CoreGetLayeredDeviceSize               @104
+    D3D12CoreRegisterLayers = Stub_D3D12CoreRegisterLayers                           @105
+    D3D12CreateRootSignatureDeserializer = Stub_D3D12CreateRootSignatureDeserializer @106
+    D3D12CreateVersionedRootSignatureDeserializer = Stub_D3D12CreateVersionedRootSignatureDeserializer @107
+    D3D12DeviceRemovedExtendedData = g_dredPlaceholder                               @108 DATA
+    D3D12EnableExperimentalFeatures = Stub_D3D12EnableExperimentalFeatures           @109
+    D3D12GetInterface = Stub_D3D12GetInterface                                       @110
+    D3D12PIXEventsReplaceBlock = Stub_D3D12PIXEventsReplaceBlock                     @111
+    D3D12PIXGetThreadInfo = Stub_D3D12PIXGetThreadInfo                               @112
+    D3D12PIXNotifyWakeFromFenceSignal = Stub_D3D12PIXNotifyWakeFromFenceSignal       @113
+    D3D12PIXReportCounter = Stub_D3D12PIXReportCounter                               @114
+    D3D12SerializeRootSignature = Stub_D3D12SerializeRootSignature                   @115
+    D3D12SerializeVersionedRootSignature = Stub_D3D12SerializeVersionedRootSignature @116
+    GetBehaviorValue = Stub_GetBehaviorValue                                         @117
+    SelfTestW                                                                        @200

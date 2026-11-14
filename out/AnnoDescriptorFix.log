@@ -1,0 +1,45 @@
+
+===== 2026-11-14 =====
+[10:03:26.606] AnnoDescriptorFix 1.4.0 loaded into C:\WINDOWS\system32\rundll32.exe
+[10:03:26.606] Settings: Enabled=1 TerrainMeshCacheMB=512 TerrainCacheScale=2.00 UploadPoolScale=2.00 ModelShadowCullObjects=65536 ModelShadowCullBatches=16384 PropShadowCullMultiplier=2 ShadowCascadeCulling=1 CpuPoolSize=524288 PermanentPoolExtra=500000 MinPermanentPoolExtra=100000 TransientToPermanent=100000 Diagnostics=1
+[10:03:26.609] === Self-test (version 1.4.0), exe: F:\SteamLibrary\steamapps\common\Anno 1800\Bin\Win64\Anno1800.exe
+[10:03:26.610] Real d3d12.dll: C:\WINDOWS\system32\d3d12.dll, 19/19 exports resolved
+[10:03:26.791] D3D12 device created by C:\WINDOWS\system32\rundll32.exe, applying fix
+[10:03:26.791] engine.ini DeviceType: DX11 (descriptor pools and upload rings are DX12 only; the shadow and terrain changes still apply)
+[10:03:26.791] Patch sites: CPU pool NOT FOUND, GPU heap/permanent pool NOT FOUND, transient slices NOT FOUND, model shadow culler NOT FOUND, prop shadow culler NOT FOUND, terrain mesh cache NOT FOUND, upload rings NOT FOUND
+[10:03:26.791] This is not the supported Anno1800.exe build (2024-11-11, v18.4). Nothing was changed.
+[10:03:26.791] Done: 0 value(s) changed in memory.
+[10:03:26.791] D3D12CreateDevice through the proxy: 0x00000000
+[10:03:27.662] Mapped image at 000002AB3DD40000 (size 0x1A055000); applying patches to this private copy:
+[10:03:27.664] Patch sites: CPU pool found, GPU heap/permanent pool found, transient slices found, model shadow culler found, prop shadow culler found, terrain mesh cache found, upload rings found
+[10:03:27.664] Terrain mesh cache:
+[10:03:27.664]   terrain mesh cache budget: 30 MB -> 512 MB, times the view distance factor
+[10:03:27.664] Upload rings (DX12 only):
+[10:03:27.664]   upload ring (context 0): 419430400 -> 838860800
+[10:03:27.664]   upload ring (context 1): 314572800 -> 629145600
+[10:03:27.664]   upload ring (contexts 2 and 5): 167772160 -> 335544320
+[10:03:27.664]   upload ring (context 3): 41943040 -> 83886080
+[10:03:27.664]   upload ring (other contexts): 104857600 -> 209715200
+[10:03:27.664] Shadow culling capacities:
+[10:03:27.664]   model shadow cull objects: 26624 -> 65536
+[10:03:27.664]   model shadow cull draw batches: 6144 -> 16384
+[10:03:27.664]   prop shadow cull capacity (call 1): single -> doubled
+[10:03:27.664]   prop shadow cull capacity (call 2): single -> doubled
+[10:03:27.664]   CPU CBV/SRV/UAV pool size: 65536 -> 524288
+[10:03:27.664]   GPU resource binding tier: 3
+[10:03:27.664]   probe shader-visible heap of 1499968 descriptors: rejected (0x80070057)
+[10:03:27.664]   probe shader-visible heap of 1249968 descriptors: rejected (0x80070057)
+[10:03:27.664]   probe shader-visible heap of 1124968 descriptors: rejected (0x80070057)
+[10:03:27.664] GPU does not accept a larger heap; moving 100000 descriptors from per-frame slice 0 to the permanent pool:
+[10:03:27.664]   permanent GPU pool size: 499968 -> 599968
+[10:03:27.664]   transient slice 0 size: 300000 -> 200000
+[10:03:27.664]   transient slice 1 offset: 300000 -> 200000
+[10:03:27.664]   transient slice 2 offset: 330000 -> 230000
+[10:03:27.664]   transient slice 3 offset: 360000 -> 260000
+[10:03:27.664]   transient slice 4 offset: 440000 -> 340000
+[10:03:27.664]   transient slice 5 offset: 470000 -> 370000
+[10:03:27.664] Self-test result: 18 value(s) changed. Hook sites (installed on the mapped copy, never executed):
+[10:03:27.665]   hook model shadow cull dispatch installed
+[10:03:27.665]   hook prop shadow cull dispatch installed
+[10:03:27.665]   hook terrain texture cache setup installed
+[10:03:27.692] === Self-test finished
