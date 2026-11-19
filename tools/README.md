@@ -1,6 +1,6 @@
 # Tools
 
-Nothing here is needed to build or use the fix. These are the scripts the patch sites were found with, and the generator for the stress-test mod.
+Nothing here is needed to build or use the fix. These are the scripts the patch sites were found with.
 
 ## exe_analysis
 
@@ -31,11 +31,5 @@ Large functions come in several chunks in the exception directory, so `fn` can s
 Every patch site in `src/dllmain.cpp` has a byte signature, so on another build the DLL simply does nothing. To find the sites again:
 
 1. Start from a string that survives updates: `pe.py str "Increase the size of"` gives the descriptor pools, the upload ring (`dynamic resource pool`) and their allocators.
-2. For sites without strings, start from the globals: the render settings object (`TerrainCacheSizeFactor` is read at `+0xB0`), the terrain cache singleton, the model and prop renderers. `writers.py` finds where they are created, `xref` where they are used.
+2. For sites without strings, start from the globals: the render settings object (`TerrainCacheSizeFactor` is read at `+0xB0`), the terrain cache singleton. `writers.py` finds where they are created, `xref` where they are used.
 3. Take the bytes with `dis ... -b`, update RVA and signature in the `PatchSite` / `HookSite` tables, rebuild, and run the self-test from the main README.
-
-## stress_test_mod
-
-`make_stress_mod.py` writes the mod `[Test] Flicker Stress Sessions` into the game's `mods` folder: 20 extra sessions that reuse the Kingsgrove map, each generated when first entered (world map markers top right, hotkeys Alt+1..0 and Shift+Alt+1..0). It copies the Kingsgrove mod from the path at the top of the script into the test mod as a nested mod, because the map needs its mine slot and icons. Kingsgrove is someone else's mod (Kreitani and Taludas): the script is here, the copy is not, and the generated mod must not be redistributed.
-
-Use a throwaway save. Sessions that were generated are stored in the savegame.
