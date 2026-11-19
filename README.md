@@ -12,6 +12,7 @@ No setting in this DLL has produced a visible difference in any test so far.
 - **DX12:** no flicker was seen with or without the DLL in the same save. The one measured effect is in the game's log: 313 `'Upload'` ring errors with the DLL off, none with it on.
 - **The September flicker** (DX12, a different save) that started this project has not been reproduced since, so none of the changes could be checked against it.
 - The explanations below come from reading the game's code. They describe real limits, but that any of them causes visible flicker is not shown. For the terrain mesh cache the measurements speak against it: see section 1.
+- **Blurry island terrain with about 30 sessions loaded** (2026-11-14/15) is not caused by this DLL: it is the same with `Enabled=0`. 1.5.0 adds two limits that could cause it, items 7 and 8 below; untested.
 
 ## What it changes
 
@@ -23,6 +24,10 @@ No setting in this DLL has produced a visible difference in any test so far.
 | 4 | Baked terrain texture cache | 812 slices | ×2 | both | "better" after 1.2 |
 | 5 | Shadow culler capacity | 26,624 models, ~50,500 props | 65,536 models, props ×2 | both | never reached in any logged session (peaks 4,323 and 29,535) |
 | 6 | Descriptor pools | 65,536 CPU, 499,968 permanent GPU | 524,288 CPU, +100,000 GPU | DX12 | the game's error log on 2026-07-03 (202,869 errors, then a crash) |
+| 7 | Terrain node textures | 80 MB | 1600 MB | both | code analysis; candidate for the blurry terrain, untested |
+| 8 | Texture streaming budget | 768 MB to about 3.3 GB | 8192 MB | both | code analysis; candidate for the blurry terrain, untested |
+
+Items 7 and 8 were found by comparing with the `flicker-fix-main` launcher (an external tool that patches the running game), which raises both; the sites were then checked in the exe.
 
 ### 1. Terrain mesh cache (1.4)
 
@@ -107,6 +112,23 @@ No logged session came near even the game's own limits, so this is headroom for 
 
 When a pool is full the game logs `Increase the size of the ... descriptor pool` and keeps allocating: the CPU pool wraps around and overwrites live descriptors, the permanent pool runs into the per-frame region. The DLL raises the CPU pool, and grows the heap and permanent pool if the GPU accepts a larger heap. Otherwise (an RTX 4090 rejects heaps above 1,000,000) it moves 100,000 descriptors from the first per-frame slice to the permanent pool.
 
+### 7. Terrain node textures (1.5)
+
+A second cache of the terrain object (`[0x1462BC758] + 0xC0`: `+0x20` enabled, `+0x24` bytes in use) holds textures per terrain node. Its trim function (`0x14F9937F0`, in the `.text1` section, reached through a jump at `0x141DDCA80`) removes entries while more than `cmp dword ptr [rdi+24h], 5000000h` is in use: **80 MB for every island of every loaded session together**. A node whose textures were removed is drawn from coarser data, which would show as blurry ground while models, props and water stay sharp. The DLL changes both compares of that limit (`0x14F993842`, `0x14F993926`). The compare is signed 32-bit, so the setting stops at 2047 MB.
+
+### 8. Texture streaming budget (1.5)
+
+The texture manager (`[0x1462BC750]`, its streaming part at `+0x50`) keeps track of all resident texture memory (`+0xE0`) against two watermarks (`+0xF0` low, `+0xF8` high). Above the low one, `0x141DEC6F0` drops the sharpest mip level of textures that were not used lately; above the high one it drops more and stops loading detail. `0x141DEC590` sets them:
+
+```
+high = max( uint32(0.3 x adapter memory), (3 - texture setting) x 512 MB + 256 MB )
+low  = 2/3 x high
+```
+
+The cast to 32 bits (`mov edx, edx` at `0x141DEC627`) wraps for cards above about 13.6 GB: a 16 GB card gets 1,792 MB, a 24 GB card 3,276 MB instead of 7,372 MB. On DX11 the game also logs `Failed querying GPU infos` at every start, and then only the minimum applies (1,792 MB at the highest texture setting).
+
+The DLL hooks `0x141DEC590` and, after the game has computed the budget, raises the high watermark to `TextureBudgetMB` and the low one to 2/3 of it. It never lowers them. If the texture manager existed before the hook, the value is applied to the live object, and the 10-second log does the same if it finds a lower value.
+
 ## Reading the log
 
 `Bin\Win64\AnnoDescriptorFix.log` is appended across game starts (reset above 4 MB). With `Diagnostics=1`, every 10 seconds (the streamed-pages numbers below only show the format, they are not measured):
@@ -114,7 +136,8 @@ When a pool is full the game logs `Increase the size of the ... descriptor pool`
 ```
 Model shadows: peak 770 / 65536 objects (1%), 310 / 16384 batches; of 1600 passes 0 over capacity, 0 dropped although they fit (totals 0 / 0)
 Prop shadows: peak 28900 / 101068 objects (28%), 320 / 9624 batches; of 1600 passes 0 over capacity, 0 dropped although they fit (totals 0 / 0)
-Terrain: meshes 57 / 844 MB (6%); baked ground textures 404 of 1624 slices free; streamed pages 310 / 1024 MB (30%) in 2900 pages
+Terrain: meshes 57 / 844 MB (6%); baked ground textures 404 of 1624 slices free; streamed pages 310 / 1024 MB (30%) in 2900 pages; node textures 75 / 1600 MB (4%)
+Textures (DX11): 2900 MB resident; detail dropped above 5461 MB, no more loaded above 8192 MB (35%)
 ```
 
 - **over capacity**: the list did not fit and the pass was skipped. Raise the capacity.
@@ -122,6 +145,8 @@ Terrain: meshes 57 / 844 MB (6%); baked ground textures 404 of 1624 slices free;
 - **meshes** near 100%: the mesh cache is too small again and will flicker. Raise `TerrainMeshCacheMB`.
 - **slices free** at 0: the baked texture cache is full. Raise `TerrainCacheScale`.
 - **streamed pages** near 100%: detail pages are being thrown away and reloaded, terrain turns blurry. Raise `TerrainPageCacheMB`.
+- **node textures** at or above the game's 80 MB, with terrain sharp at 1600 and blurry with `TerrainNodeCacheMB=0`: this limit caused the blur.
+- **Textures** resident above the game's budget (the line at startup says which value the game computed): the streamer was dropping detail. Same test with `TextureBudgetMB=0`.
 
 ## Settings (`AnnoDescriptorFix.ini`)
 
@@ -130,6 +155,8 @@ Terrain: meshes 57 / 844 MB (6%); baked ground textures 404 of 1624 slices free;
 | `Enabled` | 1 | 0 = pass-through only |
 | `TerrainMeshCacheMB` | 512 | Terrain mesh cache budget before the view distance factor (game: 30). 0 = leave, max 1024 |
 | `TerrainPageCacheMB` | 1024 | Streamed terrain page cache for all loaded islands (game: 90). 0 = leave, max 3072 |
+| `TerrainNodeCacheMB` | 1600 | Terrain node textures for all loaded islands (game: 80). 0 = leave, max 2047 |
+| `TextureBudgetMB` | 8192 | Texture streaming budget (game: 768 MB to about 3.3 GB). Only raised, never lowered. Keep it well below the graphics card's memory. 0 = leave |
 | `TerrainCacheScale` | 2.0 | Baked terrain texture cache multiplier, capped below 2048 slices |
 | `UploadPoolScale` | 2.0 | DX12 upload ring multiplier, 1–4, one ring at most 1 GB. 2.0 costs about 1.2 GB of system memory |
 | `ModelShadowCullObjects` | 65536 | Shadow-casting model instances per frame (game: 26624). 48 bytes each from the upload ring per frame |
@@ -153,7 +180,7 @@ Needs Visual Studio with the C++ x64 tools. Run `build.bat`. The output is `out\
 rundll32.exe out\d3d12.dll,SelfTest "F:\SteamLibrary\steamapps\common\Anno 1800\Bin\Win64\Anno1800.exe"
 ```
 
-Call it as `SelfTest`, not `SelfTestW`: rundll32 only passes a Unicode path when it finds the `W` variant itself. It maps the exe read-only (it doesn't run it), checks and patches that private copy, and creates a real D3D12 device through the proxy. The results go to `out\AnnoDescriptorFix.log`. Expected: the second `Patch sites:` line says `found` for every group (the first one is for rundll32 itself and says `NOT FOUND`), then the values written, then `Self-test result: 19 value(s) changed`.
+Call it as `SelfTest`, not `SelfTestW`: rundll32 only passes a Unicode path when it finds the `W` variant itself. It maps the exe read-only (it doesn't run it), checks and patches that private copy, and creates a real D3D12 device through the proxy. The results go to `out\AnnoDescriptorFix.log`. Expected: the second `Patch sites:` line says `found` for every group (the first one is for rundll32 itself and says `NOT FOUND`), then the values written, then `Self-test result: 21 value(s) changed` and four hook sites, including `texture streaming budget`.
 
 ## Install
 
@@ -179,6 +206,7 @@ Delete `d3d12.dll`, `AnnoDescriptorFix.ini` and `AnnoDescriptorFix.log` from `Bi
 
 ## Version history
 
+- **1.5.0** Terrain node texture limit (`TerrainNodeCacheMB`) and texture streaming budget (`TextureBudgetMB`), both against the blurry terrain with many sessions and both logged every 10 s. `build.bat` finds Visual Studio installs that vswhere reports as incomplete.
 - **1.4.2** `TerrainMeshCacheMB` may be set below the game's value, to force the cache to overflow as a test. No other change.
 - **1.4.1** Streamed terrain page cache budget (blurry terrain with many sessions); log line for it; removed two per-frame counters from the log that read as zero.
 - **1.4.0** Terrain mesh cache budget (the flicker); DX12 upload rings; shadow cull buffers reduced; `ShadowCascadeCulling` back to 1.
@@ -193,4 +221,4 @@ Delete `d3d12.dll`, `AnnoDescriptorFix.ini` and `AnnoDescriptorFix.log` from `Bi
 - Only the build listed above is patched. After a game update the DLL does nothing until the sites are updated.
 - Another tool that also ships a `d3d12.dll` in `Bin\Win64` would conflict. ReShade usually uses `dxgi.dll`, which is fine.
 - The real DLL's data export `D3D12DeviceRemovedExtendedData` (ordinal 108) is replaced by a placeholder. The game doesn't use it.
-- Extra memory at the defaults, all of it only as far as the caches actually fill: up to about 900 MB of video memory for terrain meshes (in practice bounded by the 2,000-node limit) and up to 1 GB for streamed terrain pages; in DX12 about 1.2 GB of system memory for the upload rings and about 16 MB per render context for CPU descriptors.
+- Extra memory at the defaults, all of it only as far as the caches actually fill: up to about 900 MB of video memory for terrain meshes (in practice bounded by the 2,000-node limit) up to 1 GB for streamed terrain pages, up to 1.6 GB for terrain node textures and up to 8 GB of streamed textures; in DX12 about 1.2 GB of system memory for the upload rings and about 16 MB per render context for CPU descriptors.

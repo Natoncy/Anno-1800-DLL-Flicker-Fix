@@ -42,7 +42,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FIX_VERSION "1.4.2"
+#define FIX_VERSION "1.5.0"
 
 // ---------------------------------------------------------------------------------------------------------
 // Forwarding table for the real System32\d3d12.dll. stubs.asm jumps through g_real; indices must match.
@@ -115,6 +115,8 @@ struct Config {
     float terrainCacheScale = 2.0f;     // baked terrain texture cache (ground textures), 1 = game default
     UINT terrainMeshCacheMB = 512;      // terrain mesh cache budget before the view distance factor; game: 30, 0 = leave
     UINT terrainPageCacheMB = 1024;     // streamed terrain texture pages of all loaded islands; game: 90, 0 = leave
+    UINT terrainNodeCacheMB = 1600;     // per-node terrain textures of all loaded islands; game: 80, 0 = leave
+    UINT textureBudgetMB = 8192;        // texture streaming budget; game: 768 to about 3300 by card and setting, 0 = leave
     float uploadPoolScale = 2.0f;       // DX12 per-context upload rings, 1 = game default
     bool diagnostics = true;            // log shadow culling load and terrain cache use
     bool shadowCascadeCulling = true;   // game default true: GPU test that sorts shadow casters into cascades
@@ -196,6 +198,14 @@ static void LoadConfigAndOpenLog()
         g_cfg.terrainPageCacheMB = 90;
     if (g_cfg.terrainPageCacheMB > 3072)
         g_cfg.terrainPageCacheMB = 3072;
+    // The game compares this one as a signed 32-bit byte count.
+    g_cfg.terrainNodeCacheMB = GetPrivateProfileIntW(s, L"TerrainNodeCacheMB", g_cfg.terrainNodeCacheMB, ini);
+    if (g_cfg.terrainNodeCacheMB > 2047)
+        g_cfg.terrainNodeCacheMB = 2047;
+    // 64-bit fields in the game; 64 GB is only a sanity cap.
+    g_cfg.textureBudgetMB = GetPrivateProfileIntW(s, L"TextureBudgetMB", g_cfg.textureBudgetMB, ini);
+    if (g_cfg.textureBudgetMB > 65536)
+        g_cfg.textureBudgetMB = 65536;
     GetPrivateProfileStringW(s, L"UploadPoolScale", L"2.0", scale, 32, ini);
     g_cfg.uploadPoolScale = (float)_wtof(scale);
     if (!(g_cfg.uploadPoolScale >= 1.0f))
@@ -325,6 +335,14 @@ static const PatchSite kMeshCacheBudget = {"terrain mesh cache budget", 0x1EB98D
 // use it up; every other page is then dropped the frame after its last use and has to be read from disk
 // again, at most one request per texture every two frames (0x141DCFCD0). Until a node's page is back, the
 // node is baked from the coarsest page: blurry terrain.
+// Terrain node textures: a second cache of the terrain singleton, [0x62BC758]+0xC0 (+0x20 enabled, +0x24 bytes
+// used). Its trim (0x14F9937F0, in the .text1 section, reached through a jmp at 0x141DDCA80) removes entries
+// while more than "cmp dword ptr [rdi+24h], 5000000h" (80 MB) is used, for all islands of all loaded sessions.
+// Both compares of that limit are patched (signed 32-bit, so at most 2047 MB). Same sites as the
+// flicker-fix-main launcher, which sets 1600 MB.
+static const PatchSite kNodeCacheLimit1 = {"terrain node texture limit (1)", 0xF993842, {0x81, 0x7F, 0x24, 0x00, 0x00, 0x00, 0x05, 0x0F, 0x8E, 0x00, 0x01, 0x00}, 12, 3, 0x5000000};
+static const PatchSite kNodeCacheLimit2 = {"terrain node texture limit (2)", 0xF993926, {0x81, 0x7F, 0x24, 0x00, 0x00, 0x00, 0x05, 0x0F, 0x8F, 0x5D, 0xFF, 0xFF}, 12, 3, 0x5000000};
+
 static const PatchSite kPageCacheBudget = {"terrain page cache budget (bytes)", 0x1EB7AEB, {0xC7, 0x47, 0x04, 0x00, 0x00, 0xA0, 0x05, 0xB8, 0x00, 0x80, 0x00, 0x00}, 12, 3, 0x5A00000};
 
 // Per-context upload rings (rd3d::CDynamicResourcePool12 'Upload'), sizes chosen by render context index in
@@ -346,6 +364,12 @@ struct HookSite {
 };
 static const HookSite kModelDispatchHook = {"model shadow cull dispatch", 0x1ED6E90, {0x40, 0x53, 0x55, 0x57, 0x48, 0x83, 0xEC, 0x60, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9}, 20, 17};
 static const HookSite kPropDispatchHook = {"prop shadow cull dispatch", 0x1F087A0, {0x40, 0x53, 0x55, 0x57, 0x48, 0x83, 0xEC, 0x60, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9}, 20, 17};
+// Texture streaming budget (texture manager [0x62BC750] + 0x50: +0xE0 bytes resident, +0xF0 low and +0xF8 high
+// watermark). 0x141DEC590 sets high = max(uint32(0.3 x adapter memory), (3 - texture setting) x 512 MB + 256 MB),
+// low = 2/3 high. The cast to 32 bits wraps on cards with more than about 13.6 GB (16 GB -> 1792 MB, 24 GB ->
+// 3276 MB). Above low the streamer drops the top mip of textures not used lately (0x141DEC6F0), and it only
+// loads more detail while resident + pending stays below high.
+static const HookSite kTextureBudgetHook = {"texture streaming budget", 0x1DEC590, {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x7C, 0x24, 0x18, 0x55, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x70, 0x48, 0x8B}, 20, 14};
 static const HookSite kTerrainCacheHook = {"terrain texture cache setup", 0x1EBA720, {0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C}, 20, 15};
 
 // Globals in the game image (RVAs).
@@ -356,9 +380,14 @@ static const DWORD kPropRendererGlobal = 0x62BC688;  // +0xC0 cull input buffer,
 // +0xD8 streamed page cache (+4 budget in bytes, +8 bytes used, +0x50 page count). The request counters at
 // +0x238..+0x244 are reset every frame by the game, so they are no use for a 10 s summary.
 static const DWORD kTerrainCacheGlobal = 0x62BC758;
+static const DWORD kTextureManagerGlobal = 0x62BC750; // vtable 0x1451F3300 (DX12) or 0x1451F4CA8 (DX11)
+static const DWORD kTextureManagerVtblDx12 = 0x51F3300;
+static const DWORD kTextureManagerVtblDx11 = 0x51F4CA8;
 
 static UINT g_meshBudgetBytes; // budget written into the game's code, 0 = not patched
 static UINT g_pageBudgetBytes; // page cache budget to apply, 0 = leave the game's 90 MB
+static UINT g_nodeLimitBytes;  // node texture limit written into the game's code, 0 = not patched
+static UINT64 g_textureBudgetBytes; // texture streaming high watermark to enforce, 0 = leave
 static UINT g_terrainSlices;   // baked texture slices the cache was created with
 
 static DWORD ImageSize(const BYTE* base)
@@ -511,16 +540,17 @@ static int ApplyPatches(BYTE* base, ID3D12Device* dev)
 
     const bool meshOk = size && SiteMatches(base, size, kMeshCacheBudget);
     const bool pageOk = size && SiteMatches(base, size, kPageCacheBudget);
+    const bool nodeOk = size && SiteMatches(base, size, kNodeCacheLimit1) && SiteMatches(base, size, kNodeCacheLimit2);
     bool uploadOk = size != 0;
     for (const PatchSite* s : kUploadSites)
         uploadOk = uploadOk && SiteMatches(base, size, *s);
 
     Log("Patch sites: CPU pool %s, GPU heap/permanent pool %s, transient slices %s, model shadow culler %s, prop shadow culler %s, "
-        "terrain mesh cache %s, terrain page cache %s, upload rings %s",
+        "terrain mesh cache %s, terrain page cache %s, terrain node textures %s, upload rings %s",
         cpuOk ? "found" : "NOT FOUND", heapOk ? "found" : "NOT FOUND", transientOk ? "found" : "NOT FOUND",
         modelCullOk ? "found" : "NOT FOUND", propCullOk ? "found" : "NOT FOUND", meshOk ? "found" : "NOT FOUND",
-        pageOk ? "found" : "NOT FOUND", uploadOk ? "found" : "NOT FOUND");
-    if (!cpuOk && !heapOk && !modelCullOk && !propCullOk && !meshOk && !pageOk && !uploadOk) {
+        pageOk ? "found" : "NOT FOUND", nodeOk ? "found" : "NOT FOUND", uploadOk ? "found" : "NOT FOUND");
+    if (!cpuOk && !heapOk && !modelCullOk && !propCullOk && !meshOk && !pageOk && !nodeOk && !uploadOk) {
         Log("This is not the supported Anno1800.exe build (2024-11-11, v18.4). Nothing was changed.");
         return 0;
     }
@@ -542,6 +572,17 @@ static int ApplyPatches(BYTE* base, ID3D12Device* dev)
             ++patched;
         }
     }
+    if (nodeOk && g_cfg.terrainNodeCacheMB) {
+        Log("Terrain node textures (%u MB -> %u MB):", kNodeCacheLimit1.original >> 20, g_cfg.terrainNodeCacheMB);
+        const UINT bytes = g_cfg.terrainNodeCacheMB << 20;
+        const int done = (int)WriteImm(base, kNodeCacheLimit1, bytes) + (int)WriteImm(base, kNodeCacheLimit2, bytes);
+        if (done == 2)
+            g_nodeLimitBytes = bytes;
+        patched += done;
+    }
+    // Applied by a hook on the function that computes it (installed with the other hooks).
+    if (g_cfg.textureBudgetMB)
+        g_textureBudgetBytes = (UINT64)g_cfg.textureBudgetMB << 20;
     if (uploadOk && g_cfg.uploadPoolScale > 1.0f) {
         Log("Upload rings (DX12 only):");
         for (const PatchSite* s : kUploadSites) {
@@ -653,7 +694,7 @@ static bool InstallDetour(BYTE* base, DWORD imageSize, const HookSite& h, void* 
 }
 
 using Fn4 = UINT64(__fastcall*)(void*, void*, void*, void*);
-static Fn4 g_modelDispatchOrig, g_propDispatchOrig, g_terrainCacheOrig;
+static Fn4 g_modelDispatchOrig, g_propDispatchOrig, g_terrainCacheOrig, g_textureBudgetOrig;
 
 // Shadow culling load: per 10 s window, peak objects/batches vs. capacity and frames over capacity
 // (on those frames the game skips the whole culled shadow pass).
@@ -748,6 +789,44 @@ static bool RecordCull(CullStats& s, const void* ctx, bool done, UINT objects, U
 
 // Terrain cache use, once per window: mesh bytes against their limit, free baked slices, and the streamed
 // page cache. A cache at or above its limit is the one that is thrashing.
+// The texture streaming object of the texture manager, or null if the manager is not there or of an unknown type.
+static BYTE* TextureStreamer(const char** mode)
+{
+    BYTE* manager = ReadAt<BYTE*>(g_gameBase + kTextureManagerGlobal);
+    if (!Readable(manager, 0x150))
+        return nullptr;
+    const BYTE* vtbl = ReadAt<const BYTE*>(manager);
+    if (vtbl == g_gameBase + kTextureManagerVtblDx12)
+        *mode = "DX12";
+    else if (vtbl == g_gameBase + kTextureManagerVtblDx11)
+        *mode = "DX11";
+    else
+        return nullptr;
+    return manager + 0x50;
+}
+
+// Raises the high watermark to the configured budget (never lowers it) and sets low to 2/3 of it, as the game does.
+static void RaiseTextureBudget(BYTE* streamer, const char* when)
+{
+    if (!g_textureBudgetBytes || !Readable(streamer + 0xF0, 16))
+        return;
+    const UINT64 high = ReadAt<UINT64>(streamer + 0xF8);
+    if (high >= g_textureBudgetBytes)
+        return;
+    const UINT64 newHigh = g_textureBudgetBytes, newLow = newHigh * 2 / 3;
+    memcpy(streamer + 0xF0, &newLow, sizeof(newLow));
+    memcpy(streamer + 0xF8, &newHigh, sizeof(newHigh));
+    Log("Texture streaming budget (%s): %llu MB -> %llu MB; detail is dropped above %llu MB", when, high >> 20, newHigh >> 20,
+        newLow >> 20);
+}
+
+static UINT64 __fastcall TextureBudgetHook(void* streamer, void* a2, void* a3, void* a4)
+{
+    UINT64 r = g_textureBudgetOrig(streamer, a2, a3, a4);
+    RaiseTextureBudget(static_cast<BYTE*>(streamer), "game computed");
+    return r;
+}
+
 static void LogTerrainCache()
 {
     const BYTE* cache = ReadAt<const BYTE*>(g_gameBase + kTerrainCacheGlobal);
@@ -774,8 +853,27 @@ static void LogTerrainCache()
         _snprintf_s(pagesText, sizeof(pagesText), _TRUNCATE, "%u / %u MB (%u%%) in %llu pages", pageUsed >> 20, pageBudget >> 20,
                     pageBudget ? (UINT)(100ull * pageUsed / pageBudget) : 0, ReadAt<UINT64>(pages + 0x50));
     }
-    Log("Terrain: meshes %u / %u MB (%u%%); baked ground textures %u of %u slices free; streamed pages %s",
-        used >> 20, (UINT)(limit / 1048576.0), limit > 0 ? (UINT)(100.0 * used / limit) : 0, freeSlices, g_terrainSlices, pagesText);
+    char nodesText[96] = "not created yet";
+    const BYTE* nodes = ReadAt<const BYTE*>(cache + 0xC0);
+    if (Readable(nodes, 0x28)) {
+        const int nodeUsed = ReadAt<int>(nodes + 0x24);
+        const UINT nodeLimit = g_nodeLimitBytes ? g_nodeLimitBytes : kNodeCacheLimit1.original;
+        _snprintf_s(nodesText, sizeof(nodesText), _TRUNCATE, "%d / %u MB (%u%%)%s", nodeUsed >> 20, nodeLimit >> 20,
+                    nodeUsed > 0 ? (UINT)(100ull * (UINT)nodeUsed / nodeLimit) : 0, ReadAt<BYTE>(nodes + 0x20) ? "" : " (disabled)");
+    }
+    Log("Terrain: meshes %u / %u MB (%u%%); baked ground textures %u of %u slices free; streamed pages %s; node textures %s",
+        used >> 20, (UINT)(limit / 1048576.0), limit > 0 ? (UINT)(100.0 * used / limit) : 0, freeSlices, g_terrainSlices, pagesText,
+        nodesText);
+
+    const char* mode = "";
+    BYTE* streamer = TextureStreamer(&mode);
+    if (streamer) {
+        RaiseTextureBudget(streamer, "live");
+        const UINT64 resident = ReadAt<UINT64>(streamer + 0xE0), low = ReadAt<UINT64>(streamer + 0xF0),
+                     high = ReadAt<UINT64>(streamer + 0xF8);
+        Log("Textures (%s): %llu MB resident; detail dropped above %llu MB, no more loaded above %llu MB (%u%%)", mode,
+            resident >> 20, low >> 20, high >> 20, high ? (UINT)(100ull * resident / high) : 0);
+    }
 }
 
 // cModelCullingEnabled / cPropCullingEnabled come from a byte in each renderer (set to 1 in the constructor,
@@ -864,6 +962,13 @@ static void InstallHooks(BYTE* base)
     }
     if (g_cfg.diagnostics || g_cfg.terrainCacheScale > 1.0f)
         InstallDetour(base, size, kTerrainCacheHook, reinterpret_cast<void*>(&TerrainCacheHook), reinterpret_cast<void**>(&g_terrainCacheOrig));
+    if (g_textureBudgetBytes) {
+        InstallDetour(base, size, kTextureBudgetHook, reinterpret_cast<void*>(&TextureBudgetHook), reinterpret_cast<void**>(&g_textureBudgetOrig));
+        // The texture manager may exist already; then its budget was computed before the hook.
+        const char* mode = "";
+        if (BYTE* streamer = TextureStreamer(&mode))
+            RaiseTextureBudget(streamer, "existing");
+    }
 }
 
 // The game creates a D3D12 device at startup even when it then renders with DX11, so this DLL runs in both
@@ -918,7 +1023,7 @@ static void OnDeviceCreated(IUnknown* unknown)
     int n = ApplyPatches(base, dev);
     Log("Done: %d value(s) changed in memory.", n);
 
-    if (n > 0) {
+    if (n > 0 || g_textureBudgetBytes) {
         Log("Installing hooks:");
         InstallHooks(base);
     }
@@ -985,6 +1090,7 @@ extern "C" void CALLBACK SelfTestW(HWND, HINSTANCE, LPWSTR cmdLine, int)
         InstallDetour(base, size, kModelDispatchHook, reinterpret_cast<void*>(&ModelDispatchHook), &unused);
         InstallDetour(base, size, kPropDispatchHook, reinterpret_cast<void*>(&PropDispatchHook), &unused);
         InstallDetour(base, size, kTerrainCacheHook, reinterpret_cast<void*>(&TerrainCacheHook), &unused);
+        InstallDetour(base, size, kTextureBudgetHook, reinterpret_cast<void*>(&TextureBudgetHook), &unused);
         FreeLibrary(image);
     }
     if (dev)
@@ -1005,10 +1111,12 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         wchar_t exe[MAX_PATH];
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         Log("AnnoDescriptorFix %s loaded into %ls", FIX_VERSION, exe);
-        Log("Settings: Enabled=%d TerrainMeshCacheMB=%u TerrainPageCacheMB=%u TerrainCacheScale=%.2f UploadPoolScale=%.2f "
+        Log("Settings: Enabled=%d TerrainNodeCacheMB=%u TextureBudgetMB=%u TerrainMeshCacheMB=%u TerrainPageCacheMB=%u "
+            "TerrainCacheScale=%.2f UploadPoolScale=%.2f "
             "ModelShadowCullObjects=%u ModelShadowCullBatches=%u PropShadowCullMultiplier=%u ShadowCascadeCulling=%d CpuPoolSize=%u "
             "PermanentPoolExtra=%u MinPermanentPoolExtra=%u TransientToPermanent=%u Diagnostics=%d",
-            (int)g_cfg.enabled, g_cfg.terrainMeshCacheMB, g_cfg.terrainPageCacheMB, g_cfg.terrainCacheScale, g_cfg.uploadPoolScale,
+            (int)g_cfg.enabled, g_cfg.terrainNodeCacheMB, g_cfg.textureBudgetMB, g_cfg.terrainMeshCacheMB, g_cfg.terrainPageCacheMB,
+            g_cfg.terrainCacheScale, g_cfg.uploadPoolScale,
             g_cfg.modelCullObjects,
             g_cfg.modelCullBatches, g_cfg.propCullMultiplier, (int)g_cfg.shadowCascadeCulling, g_cfg.cpuPoolSize, g_cfg.permanentExtra,
             g_cfg.minPermanentExtra, g_cfg.transientToPermanent, (int)g_cfg.diagnostics);
