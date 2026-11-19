@@ -1,0 +1,15 @@
+# Visual Studio workspace cache (tens of MB, machine specific)
+.vs/
+
+# Build intermediates and the self-test log. out/d3d12.dll and out/AnnoDescriptorFix.ini stay tracked
+# so the repository always holds a ready-to-copy build.
+out/*.obj
+out/*.exp
+out/*.lib
+out/*.log
+
+# Caches written by tools/exe_analysis
+tools/exe_analysis/pdata.npy
+tools/exe_analysis/strings.pkl
+tools/exe_analysis/*.txt
+__pycache__/

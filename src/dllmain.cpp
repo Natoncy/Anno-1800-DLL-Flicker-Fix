@@ -42,7 +42,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FIX_VERSION "1.4.0"
+#define FIX_VERSION "1.4.2"
 
 // ---------------------------------------------------------------------------------------------------------
 // Forwarding table for the real System32\d3d12.dll. stubs.asm jumps through g_real; indices must match.
@@ -114,6 +114,7 @@ struct Config {
     UINT propCullMultiplier = 2;        // 1 = game default, 2 = built-in doubling, 3/5/9 = larger
     float terrainCacheScale = 2.0f;     // baked terrain texture cache (ground textures), 1 = game default
     UINT terrainMeshCacheMB = 512;      // terrain mesh cache budget before the view distance factor; game: 30, 0 = leave
+    UINT terrainPageCacheMB = 1024;     // streamed terrain texture pages of all loaded islands; game: 90, 0 = leave
     float uploadPoolScale = 2.0f;       // DX12 per-context upload rings, 1 = game default
     bool diagnostics = true;            // log shadow culling load and terrain cache use
     bool shadowCascadeCulling = true;   // game default true: GPU test that sorts shadow casters into cascades
@@ -185,10 +186,16 @@ static void LoadConfigAndOpenLog()
     // The game compares the budget as a signed 32-bit byte count after multiplying it by the view distance
     // factor (up to 1.75), so 1024 MB is the most that stays below 2 GB.
     g_cfg.terrainMeshCacheMB = GetPrivateProfileIntW(s, L"TerrainMeshCacheMB", g_cfg.terrainMeshCacheMB, ini);
-    if (g_cfg.terrainMeshCacheMB && g_cfg.terrainMeshCacheMB < 30)
-        g_cfg.terrainMeshCacheMB = 30;
+    // Values below the game's own budget are allowed on purpose: a few MB make the cache overflow in any
+    // scene, which is the way to see what an overflowing mesh cache looks like (test only).
     if (g_cfg.terrainMeshCacheMB > 1024)
         g_cfg.terrainMeshCacheMB = 1024;
+    // Unsigned 32-bit byte count in the game; 3072 MB keeps "used + one page" from wrapping.
+    g_cfg.terrainPageCacheMB = GetPrivateProfileIntW(s, L"TerrainPageCacheMB", g_cfg.terrainPageCacheMB, ini);
+    if (g_cfg.terrainPageCacheMB && g_cfg.terrainPageCacheMB < 90)
+        g_cfg.terrainPageCacheMB = 90;
+    if (g_cfg.terrainPageCacheMB > 3072)
+        g_cfg.terrainPageCacheMB = 3072;
     GetPrivateProfileStringW(s, L"UploadPoolScale", L"2.0", scale, 32, ini);
     g_cfg.uploadPoolScale = (float)_wtof(scale);
     if (!(g_cfg.uploadPoolScale >= 1.0f))
@@ -311,6 +318,15 @@ static const PatchSite kPropObjectLea = {"prop shadow cull objects", 0x1DA1098, 
 // game's 30 MB setting. The multiplication by the view distance factor stays.
 static const PatchSite kMeshCacheBudget = {"terrain mesh cache budget", 0x1EB98D9, {0x41, 0x8B, 0x80, 0x68, 0x01, 0x00, 0x00, 0xF3, 0x48, 0x0F, 0x2A, 0xC0}, 12, 0, 31457280};
 
+// Streamed terrain pages (tint, normal and other page textures the terrain is baked from). The terrain cache
+// init stores a fixed budget, "mov dword ptr [rdi+4], 5A00000h" (90 MB), into the page cache it creates at
+// [terrain cache + 0xD8]. That one budget covers every island of every loaded session. Each streamed
+// texture's coarsest page is never evicted (trim at 0x141DD3130), so with many islands loaded those alone can
+// use it up; every other page is then dropped the frame after its last use and has to be read from disk
+// again, at most one request per texture every two frames (0x141DCFCD0). Until a node's page is back, the
+// node is baked from the coarsest page: blurry terrain.
+static const PatchSite kPageCacheBudget = {"terrain page cache budget (bytes)", 0x1EB7AEB, {0xC7, 0x47, 0x04, 0x00, 0x00, 0xA0, 0x05, 0xB8, 0x00, 0x80, 0x00, 0x00}, 12, 3, 0x5A00000};
+
 // Per-context upload rings (rd3d::CDynamicResourcePool12 'Upload'), sizes chosen by render context index in
 // the context setup at 0x141D69DF0: 0 -> 400 MB, 1 -> 300 MB, 2 and 5 -> 160 MB, 3 -> 40 MB, others 100 MB.
 static const PatchSite kUploadOther = {"upload ring (other contexts)", 0x1D69ECA, {0x48, 0xC7, 0x45, 0xE4, 0x00, 0x00, 0x40, 0x06, 0xC7, 0x45, 0xEC, 0xC3}, 12, 4, 0x6400000};
@@ -337,10 +353,12 @@ static const DWORD kSettingsGlobal = 0x62BC5E8;      // render settings; +0x164 
 static const DWORD kModelRendererGlobal = 0x62BC6B0; // +0x8C0 cull input buffer, +0x8C8 input draw args buffer
 static const DWORD kPropRendererGlobal = 0x62BC688;  // +0xC0 cull input buffer, +0xC8 input draw args buffer
 // Terrain cache: +0x48 bytes held in mesh buffers, +0x70 vector<int> of free baked texture slices,
-// +0x238 / +0x23C vertex / index buffer requests, +0x240 / +0x244 buffers actually created (all cumulative).
+// +0xD8 streamed page cache (+4 budget in bytes, +8 bytes used, +0x50 page count). The request counters at
+// +0x238..+0x244 are reset every frame by the game, so they are no use for a 10 s summary.
 static const DWORD kTerrainCacheGlobal = 0x62BC758;
 
 static UINT g_meshBudgetBytes; // budget written into the game's code, 0 = not patched
+static UINT g_pageBudgetBytes; // page cache budget to apply, 0 = leave the game's 90 MB
 static UINT g_terrainSlices;   // baked texture slices the cache was created with
 
 static DWORD ImageSize(const BYTE* base)
@@ -492,26 +510,35 @@ static int ApplyPatches(BYTE* base, ID3D12Device* dev)
                             SiteMatches(base, size, kPropBatchLea) && SiteMatches(base, size, kPropObjectLea);
 
     const bool meshOk = size && SiteMatches(base, size, kMeshCacheBudget);
+    const bool pageOk = size && SiteMatches(base, size, kPageCacheBudget);
     bool uploadOk = size != 0;
     for (const PatchSite* s : kUploadSites)
         uploadOk = uploadOk && SiteMatches(base, size, *s);
 
     Log("Patch sites: CPU pool %s, GPU heap/permanent pool %s, transient slices %s, model shadow culler %s, prop shadow culler %s, "
-        "terrain mesh cache %s, upload rings %s",
+        "terrain mesh cache %s, terrain page cache %s, upload rings %s",
         cpuOk ? "found" : "NOT FOUND", heapOk ? "found" : "NOT FOUND", transientOk ? "found" : "NOT FOUND",
         modelCullOk ? "found" : "NOT FOUND", propCullOk ? "found" : "NOT FOUND", meshOk ? "found" : "NOT FOUND",
-        uploadOk ? "found" : "NOT FOUND");
-    if (!cpuOk && !heapOk && !modelCullOk && !propCullOk && !meshOk && !uploadOk) {
+        pageOk ? "found" : "NOT FOUND", uploadOk ? "found" : "NOT FOUND");
+    if (!cpuOk && !heapOk && !modelCullOk && !propCullOk && !meshOk && !pageOk && !uploadOk) {
         Log("This is not the supported Anno1800.exe build (2024-11-11, v18.4). Nothing was changed.");
         return 0;
     }
 
     int patched = 0;
-    if (meshOk && g_cfg.terrainMeshCacheMB > (kMeshCacheBudget.original >> 20)) {
+    if (meshOk && g_cfg.terrainMeshCacheMB) {
         Log("Terrain mesh cache:");
         const UINT bytes = g_cfg.terrainMeshCacheMB << 20;
         if (WriteMeshBudget(base, kMeshCacheBudget, bytes)) {
             g_meshBudgetBytes = bytes;
+            ++patched;
+        }
+    }
+    if (pageOk && g_cfg.terrainPageCacheMB > (kPageCacheBudget.original >> 20)) {
+        Log("Terrain page cache (%u MB -> %u MB):", kPageCacheBudget.original >> 20, g_cfg.terrainPageCacheMB);
+        const UINT bytes = g_cfg.terrainPageCacheMB << 20;
+        if (WriteImm(base, kPageCacheBudget, bytes)) {
+            g_pageBudgetBytes = bytes; // also applied at run time if the cache already exists
             ++patched;
         }
     }
@@ -719,28 +746,36 @@ static bool RecordCull(CullStats& s, const void* ctx, bool done, UINT objects, U
     return close;
 }
 
-// Terrain cache use, once per window. "created" counts mesh buffers that had to be built because nothing
-// reusable was cached; a high number while the camera stands still, with the cache at its limit, means
-// visible terrain nodes are evicting each other.
+// Terrain cache use, once per window: mesh bytes against their limit, free baked slices, and the streamed
+// page cache. A cache at or above its limit is the one that is thrashing.
 static void LogTerrainCache()
 {
-    static UINT lastRequests, lastCreated;
     const BYTE* cache = ReadAt<const BYTE*>(g_gameBase + kTerrainCacheGlobal);
     BYTE* settings = ReadAt<BYTE*>(g_gameBase + kSettingsGlobal);
     if (!Readable(cache, 0x248) || !Readable(settings + 0xB0, 4) || !Readable(settings + 0x168, 4))
         return;
     const UINT used = ReadAt<UINT>(cache + 0x48);
-    const UINT requests = ReadAt<UINT>(cache + 0x238) + ReadAt<UINT>(cache + 0x23C);
-    const UINT created = ReadAt<UINT>(cache + 0x240) + ReadAt<UINT>(cache + 0x244);
     const UINT budget = g_meshBudgetBytes ? g_meshBudgetBytes : ReadAt<UINT>(settings + 0x168);
     const double limit = (double)budget * ReadAt<float>(settings + 0xB0);
     const UINT freeSlices = VectorCount(cache + 0x70, 4);
-    const UINT windowRequests = requests - lastRequests, windowCreated = created - lastCreated;
-    lastRequests = requests;
-    lastCreated = created;
-    Log("Terrain meshes: %u / %u MB (%u%%), %u buffers requested, %u of them created new; baked ground textures: %u of %u slices free",
-        used >> 20, (UINT)(limit / 1048576.0), limit > 0 ? (UINT)(100.0 * used / limit) : 0, windowRequests, windowCreated,
-        freeSlices, g_terrainSlices);
+
+    char pagesText[128] = "not created yet";
+    BYTE* pages = ReadAt<BYTE*>(cache + 0xD8);
+    if (Readable(pages, 0x58)) {
+        UINT pageBudget = ReadAt<UINT>(pages + 4);
+        // The cache was created before the code patch (or by a code path that does not use it): set the
+        // budget on the live object. Only the game's own value is replaced.
+        if (g_pageBudgetBytes && pageBudget == kPageCacheBudget.original) {
+            memcpy(pages + 4, &g_pageBudgetBytes, sizeof(g_pageBudgetBytes));
+            pageBudget = g_pageBudgetBytes;
+            Log("Terrain page cache existed already; budget set to %u MB on the live cache", pageBudget >> 20);
+        }
+        const UINT pageUsed = ReadAt<UINT>(pages + 8);
+        _snprintf_s(pagesText, sizeof(pagesText), _TRUNCATE, "%u / %u MB (%u%%) in %llu pages", pageUsed >> 20, pageBudget >> 20,
+                    pageBudget ? (UINT)(100ull * pageUsed / pageBudget) : 0, ReadAt<UINT64>(pages + 0x50));
+    }
+    Log("Terrain: meshes %u / %u MB (%u%%); baked ground textures %u of %u slices free; streamed pages %s",
+        used >> 20, (UINT)(limit / 1048576.0), limit > 0 ? (UINT)(100.0 * used / limit) : 0, freeSlices, g_terrainSlices, pagesText);
 }
 
 // cModelCullingEnabled / cPropCullingEnabled come from a byte in each renderer (set to 1 in the constructor,
@@ -970,10 +1005,11 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         wchar_t exe[MAX_PATH];
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         Log("AnnoDescriptorFix %s loaded into %ls", FIX_VERSION, exe);
-        Log("Settings: Enabled=%d TerrainMeshCacheMB=%u TerrainCacheScale=%.2f UploadPoolScale=%.2f ModelShadowCullObjects=%u "
-            "ModelShadowCullBatches=%u PropShadowCullMultiplier=%u ShadowCascadeCulling=%d CpuPoolSize=%u PermanentPoolExtra=%u "
-            "MinPermanentPoolExtra=%u TransientToPermanent=%u Diagnostics=%d",
-            (int)g_cfg.enabled, g_cfg.terrainMeshCacheMB, g_cfg.terrainCacheScale, g_cfg.uploadPoolScale, g_cfg.modelCullObjects,
+        Log("Settings: Enabled=%d TerrainMeshCacheMB=%u TerrainPageCacheMB=%u TerrainCacheScale=%.2f UploadPoolScale=%.2f "
+            "ModelShadowCullObjects=%u ModelShadowCullBatches=%u PropShadowCullMultiplier=%u ShadowCascadeCulling=%d CpuPoolSize=%u "
+            "PermanentPoolExtra=%u MinPermanentPoolExtra=%u TransientToPermanent=%u Diagnostics=%d",
+            (int)g_cfg.enabled, g_cfg.terrainMeshCacheMB, g_cfg.terrainPageCacheMB, g_cfg.terrainCacheScale, g_cfg.uploadPoolScale,
+            g_cfg.modelCullObjects,
             g_cfg.modelCullBatches, g_cfg.propCullMultiplier, (int)g_cfg.shadowCascadeCulling, g_cfg.cpuPoolSize, g_cfg.permanentExtra,
             g_cfg.minPermanentExtra, g_cfg.transientToPermanent, (int)g_cfg.diagnostics);
     } else if (reason == DLL_PROCESS_DETACH) {

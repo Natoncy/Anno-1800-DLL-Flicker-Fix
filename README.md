@@ -1,25 +1,35 @@
-# AnnoDescriptorFix
+# Anno 1800 DLL Flicker Fix (AnnoDescriptorFix)
 
-Raises fixed-size limits in Anno 1800's renderer that cause flicker in large games and, in DirectX 12, descriptor-pool crashes. `Anno1800.exe` is never modified on disk: a proxy `d3d12.dll` next to the exe changes a few constants in the game's code in memory at startup.
+Raises fixed-size limits in Anno 1800's renderer that cause terrain and shadow flicker in large games and, in DirectX 12, descriptor-pool crashes. `Anno1800.exe` is never modified on disk: a proxy `d3d12.dll` next to the exe changes a few constants in the game's code in memory at startup.
 
 Supported: Anno 1800 build 2024-11-11 (v18.4.1412158). The terrain and shadow changes apply in DX11 and DX12, the pool and upload-ring changes only in DX12. The game creates a D3D12 device at startup in both modes, so the DLL loads either way; the log says which mode `engine.ini` selects.
+
+## Status (2026-11-15): unproven
+
+No setting in this DLL has produced a visible difference in any test so far.
+
+- **DX11:** a save with 32 sessions (1,225 islands) does not flicker with the DLL switched off (`Enabled=0`), nor with any setting forced to an extreme (`ShadowCascadeCulling=0`, `TerrainMeshCacheMB=5`, `TerrainMeshCacheMB=0`). There is no DX11 flicker on the test machine to fix, so nothing here is needed on DX11.
+- **DX12:** no flicker was seen with or without the DLL in the same save. The one measured effect is in the game's log: 313 `'Upload'` ring errors with the DLL off, none with it on.
+- **The September flicker** (DX12, a different save) that started this project has not been reproduced since, so none of the changes could be checked against it.
+- The explanations below come from reading the game's code. They describe real limits, but that any of them causes visible flicker is not shown. For the terrain mesh cache the measurements speak against it: see section 1.
 
 ## What it changes
 
 | # | Limit | Game | Default here | Mode | Evidence |
 |---|---|---:|---:|---|---|
-| 1 | Terrain mesh cache budget | 30 MB × 1.05–1.75 | 512 MB × 1.05–1.75 | both | code analysis; matches what the community flicker-fix mods work around; not yet confirmed in game |
-| 2 | Upload ring per render context | 400 / 300 / 160 / 40 / 100 MB | ×2 | DX12 | the game's own error log (69,327 overflow errors in 73 sessions) |
-| 3 | Baked terrain texture cache | 812 slices | ×2 | both | "better" after 1.2 |
-| 4 | Shadow culler capacity | 26,624 models, ~50,500 props | 65,536 models, props ×2 | both | never reached in any logged session (peaks 4,323 and 29,535) |
-| 5 | Descriptor pools | 65,536 CPU, 499,968 permanent GPU | 524,288 CPU, +100,000 GPU | DX12 | the game's error log on 2026-07-03 (202,869 errors, then a crash) |
+| 1 | Terrain mesh cache budget | 30 MB × 1.05–1.75 | 512 MB × 1.05–1.75 | both | code analysis only; no visible effect in any test so far (see below) |
+| 2 | Streamed terrain page cache | 90 MB | 1024 MB | both | code analysis only; it did not change the blurry terrain it was added for |
+| 3 | Upload ring per render context | 400 / 300 / 160 / 40 / 100 MB | ×2 | DX12 | the game's own error log (69,327 overflow errors in 73 sessions) |
+| 4 | Baked terrain texture cache | 812 slices | ×2 | both | "better" after 1.2 |
+| 5 | Shadow culler capacity | 26,624 models, ~50,500 props | 65,536 models, props ×2 | both | never reached in any logged session (peaks 4,323 and 29,535) |
+| 6 | Descriptor pools | 65,536 CPU, 499,968 permanent GPU | 524,288 CPU, +100,000 GPU | DX12 | the game's error log on 2026-07-03 (202,869 errors, then a crash) |
 
-### 1. Terrain mesh cache (new in 1.4)
+### 1. Terrain mesh cache (1.4)
 
 The terrain keeps the vertex and index buffers of its nodes in an LRU cache (`0x1462BC758`). Before creating a buffer, `0x141EB98C0` makes room:
 
 ```
-limit = settings[+0x168] (31,457,280) * settings[+0xB0] (TerrainCacheSizeFactor, 1.05 - 1.75)
+limit = settings[+0x168] * settings[+0xB0] (TerrainCacheSizeFactor, 1.05 - 1.75)
 while (used + 4 * newBuffer > limit) {
     if (no released buffers are left to free)
         evict an LRU node: one without a baked texture if there is one, otherwise the list tail
@@ -27,13 +37,40 @@ while (used + 4 * newBuffer > limit) {
 }
 ```
 
-Nothing stops the evicted node from being on screen. Once the terrain in view needs more than the budget, visible nodes evict each other every frame, and a node has no mesh until it is rebuilt. That fits the symptom (shadows and sometimes ground flicker, mostly when a lot of detailed terrain is in view), but it has not been confirmed in game yet: the `Terrain meshes:` log line is there to do that. The same code runs in DX11 and DX12.
+`settings[+0x168]` is 30 MB in the settings constructor and was 25 MB at run time on the test machine, so the limit there was 41 MB. Nothing stops the evicted node from being on screen. Once the terrain in view needs more than the budget, visible nodes evict each other every frame, and a node has no mesh until it is rebuilt. The same code runs in DX11 and DX12.
 
 The community flicker fixes (Flicker Fix, Another Flicker Fix, Powerfull Flicker Fix) empty the terrain meshes of several LOD levels on every island. That shrinks exactly what this cache holds, which is why they work, and why they need terrain quality on maximum.
 
-The DLL replaces `mov eax, [r8+168h]` at `0x141EB98D9` with `mov eax, <budget>`. The multiplication by the view distance factor stays. Video memory is only used as far as the cache fills.
+The DLL replaces `mov eax, [r8+168h]` at `0x141EB98D9` with `mov eax, <budget>`. The multiplication by the view distance factor stays. Video memory is only used as far as the cache fills. Two other limits remain on the same cache and now take over: at most 2,000 cached nodes (`0x141EB9C9B`) and the baked texture slices (item 4).
 
-### 2. Upload rings (new in 1.4, DX12)
+**In-game test, 2026-11-14 (DX11, v1.4.0):** a save with 28 sessions loaded, 20 of them on the Kingsgrove map from the stress-test mod (1,164 island loads). No flicker at any zoom or while moving the camera. The log showed 57 MB of terrain meshes in use, above the game's 41 MB limit, so without the patch the cache would have been evicting.
+
+**That is not proof that this patch removed the flicker, and the runs of 2026-11-15 speak against it for DX11:**
+
+| Run (same 32-session save) | Mode | Fix | Terrain meshes | Flicker |
+|---|---|---|---|---|
+| `TerrainMeshCacheMB=0` | DX11 | on, mesh patch off | 25 of 41 MB | none |
+| `Enabled=0` | DX11 | off entirely | not logged | none |
+| defaults | DX12 | on | 17 of 844 MB | none |
+| `Enabled=0` | DX12 | off entirely | not logged | none seen; 313 upload-ring errors in the game log |
+| `ShadowCascadeCulling=0` | DX11 | on | 0 of 844 MB | none |
+| `TerrainMeshCacheMB=5` | DX11 | on, limit 8 MB | 2 of 8 MB | none |
+
+So this save does not flicker on DX11 in any configuration, including the DLL switched off and the 1.3 behaviour (`ShadowCascadeCulling=0`) switched back on.
+
+The mesh cache never overflowed in any run, not even with the limit forced down to 8 MB, because a view needs very little: across all logged runs the cache held about 45 KB per terrain node, and a single view used 50 to 100 nodes, a few MB. The game's 41 MB therefore holds about 870 nodes, which matches its 812 baked texture slices. The cache only fills after touring many islands, and what it then evicts is terrain that is no longer in view. For visible nodes to evict each other, as described above, a single view would need more than about 800 nodes, and no test came anywhere near that. The mechanism exists in the code, but there is no evidence that it happens in play, so there is no evidence that this patch does anything useful.
+
+### 2. Streamed terrain page cache (1.4.1)
+
+The same test showed very blurry island terrain (everything else sharp). The mesh cache and the baked slices both had room, so the cause is elsewhere. The likely one:
+
+Terrain nodes are baked from streamed page textures (`rd3d::CStreamedTexture`: tint, normal and other pages per island). Loaded pages live in a cache at `[terrain cache + 0xD8]` whose budget is a constant, `mov dword ptr [rdi+4], 5A00000h` at `0x141EB7AEB`: **90 MB for every island of every loaded session together**. The trim (`0x141DD3130`) never evicts a texture's coarsest page, and drops any other page that was not used in the current frame while the cache is over budget. With many sessions loaded the coarsest pages alone can use the budget up. Detail pages are then thrown away right after use and must be read from disk again, at most one request per streamed texture every two frames (`0x141DCFCD0`). A node whose page is not there is baked from the coarsest page (`0x141DA56C0`, re-baked when the page arrives), so the terrain stays blurry for as long as the pages keep coming and going.
+
+The DLL changes the constant, and also sets the budget on the live cache if it was created before the patch. This is from code analysis only.
+
+**Result, 2026-11-15:** the blur did not change with 1.4.1, and not with `TerrainMeshCacheMB=0` either. In those runs the page cache peaked at 53 MB in 111 pages, below even the game's 90 MB, so this cache was not the cause. The setting stays because the limit is real and nothing else scales it, but it has no demonstrated effect. The blurry terrain is not caused by the DLL: it is the same with `Enabled=0`, the same on DX12, and gone in a save without the 20 Kingsgrove test sessions. It is something in the game that gives out with about 30 sessions (1,225 islands) loaded; what exactly is not known.
+
+### 3. Upload rings (1.4, DX12)
 
 Each render context owns a ring of upload memory (`rd3d::CDynamicResourcePool12`, name `Upload`), sized in the context setup at `0x141D69DF0`. Mapping a dynamic buffer (`0x141D5EF20`) takes the *whole buffer size* from the ring. When the ring is full, `Allocate` (`0x141D60500`) logs
 
@@ -45,11 +82,13 @@ and returns null. The caller then drops what it was doing for that frame. For th
 
 This also explains why 1.1–1.3 could make things worse: they raised the model cull buffer from 26,624 to 262,144 objects and the prop buffer five-fold, and both are taken from the ring in full every frame (about 38 MB instead of 6 MB). The 2025 logs show 1–24 overflow errors per affected session; with 1.3 installed, sessions on 2026-10-03, -04 and -10 show 2,661, 3,145 and 63,136. Since 1.4 the cull buffers are only modestly larger than the game's (about 13 MB per frame) and the rings are doubled.
 
-### 3. Baked terrain texture cache
+Measured on 2026-11-15 in DX12 with the same save: 313 of these errors in a run with `Enabled=0` (32 sessions), none in a run with the fix on (39 sessions). This is the one change with a measured effect so far. No flicker was seen in either run.
+
+### 4. Baked terrain texture cache
 
 Terrain materials are baked into a fixed-size texture-array cache (`0x141EBA720`). Its slice count is `budget (settings+0x164) × factor (settings+0xB0) / bytes per slice`. `TerrainCacheScale` multiplies the factor while the game computes that size; the result is capped below D3D12's 2048-slice limit.
 
-### 4. Shadow culling capacity
+### 5. Shadow culling capacity
 
 The shadow pass culls shadow casters on the GPU (`shaders/fx/model_culler.fx`, `prop_culler.fx`). If the per-frame list is larger than the buffer, the dispatch (`0x141ED6E90`, props `0x141F087A0`) returns false and all culled shadows are skipped for the frame, without a log message. The game always creates the "small" model buffers (26,624 objects, 6,144 batches); the prop capacity comes from a settings formula with a "double" flag the game never sets.
 
@@ -57,7 +96,7 @@ No logged session came near even the game's own limits, so this is headroom for 
 
 `ShadowCascadeCulling=0` (the 1.3 default) turns off the shader's per-cascade test. It made the flicker worse and is off by default again; the DLL no longer touches the flag unless the setting is 0.
 
-### 5. Descriptor pools (DX12)
+### 6. Descriptor pools (DX12)
 
 | Pool | Size | Set at (RVA) |
 |---|---:|---|
@@ -70,18 +109,19 @@ When a pool is full the game logs `Increase the size of the ... descriptor pool`
 
 ## Reading the log
 
-`Bin\Win64\AnnoDescriptorFix.log` is appended across game starts (reset above 4 MB). With `Diagnostics=1`, every 10 seconds:
+`Bin\Win64\AnnoDescriptorFix.log` is appended across game starts (reset above 4 MB). With `Diagnostics=1`, every 10 seconds (the streamed-pages numbers below only show the format, they are not measured):
 
 ```
-Model shadows: peak 4100 / 65536 objects (6%), 230 / 16384 batches; of 1600 passes 0 over capacity, 0 dropped although they fit (totals 0 / 0)
-Prop shadows: peak 29000 / 101068 objects (28%), 630 / 9624 batches; of 1600 passes 0 over capacity, 0 dropped although they fit (totals 0 / 0)
-Terrain meshes: 310 / 844 MB (36%), 5200 buffers requested, 40 of them created new; baked ground textures: 900 of 1624 slices free
+Model shadows: peak 770 / 65536 objects (1%), 310 / 16384 batches; of 1600 passes 0 over capacity, 0 dropped although they fit (totals 0 / 0)
+Prop shadows: peak 28900 / 101068 objects (28%), 320 / 9624 batches; of 1600 passes 0 over capacity, 0 dropped although they fit (totals 0 / 0)
+Terrain: meshes 57 / 844 MB (6%); baked ground textures 404 of 1624 slices free; streamed pages 310 / 1024 MB (30%) in 2900 pages
 ```
 
 - **over capacity**: the list did not fit and the pass was skipped. Raise the capacity.
 - **dropped although they fit**: the pass failed for another reason, in DX12 a full upload ring (check the game's log for the `'Upload'` error). Raise `UploadPoolScale`.
-- **Terrain meshes** near 100% with many buffers "created new" while the camera stands still: the mesh cache is still too small. Raise `TerrainMeshCacheMB`.
+- **meshes** near 100%: the mesh cache is too small again and will flicker. Raise `TerrainMeshCacheMB`.
 - **slices free** at 0: the baked texture cache is full. Raise `TerrainCacheScale`.
+- **streamed pages** near 100%: detail pages are being thrown away and reloaded, terrain turns blurry. Raise `TerrainPageCacheMB`.
 
 ## Settings (`AnnoDescriptorFix.ini`)
 
@@ -89,6 +129,7 @@ Terrain meshes: 310 / 844 MB (36%), 5200 buffers requested, 40 of them created n
 |---|---:|---|
 | `Enabled` | 1 | 0 = pass-through only |
 | `TerrainMeshCacheMB` | 512 | Terrain mesh cache budget before the view distance factor (game: 30). 0 = leave, max 1024 |
+| `TerrainPageCacheMB` | 1024 | Streamed terrain page cache for all loaded islands (game: 90). 0 = leave, max 3072 |
 | `TerrainCacheScale` | 2.0 | Baked terrain texture cache multiplier, capped below 2048 slices |
 | `UploadPoolScale` | 2.0 | DX12 upload ring multiplier, 1–4, one ring at most 1 GB. 2.0 costs about 1.2 GB of system memory |
 | `ModelShadowCullObjects` | 65536 | Shadow-casting model instances per frame (game: 26624). 48 bytes each from the upload ring per frame |
@@ -112,17 +153,39 @@ Needs Visual Studio with the C++ x64 tools. Run `build.bat`. The output is `out\
 rundll32.exe out\d3d12.dll,SelfTest "F:\SteamLibrary\steamapps\common\Anno 1800\Bin\Win64\Anno1800.exe"
 ```
 
-Call it as `SelfTest`, not `SelfTestW`: rundll32 only passes a Unicode path when it finds the `W` variant itself. It maps the exe read-only (it doesn't run it), checks and patches that private copy, and creates a real D3D12 device through the proxy. The results go to `out\AnnoDescriptorFix.log`. Expected: every group in the `Patch sites:` line says `found`, then the values written, then `Self-test result: 18 value(s) changed`.
+Call it as `SelfTest`, not `SelfTestW`: rundll32 only passes a Unicode path when it finds the `W` variant itself. It maps the exe read-only (it doesn't run it), checks and patches that private copy, and creates a real D3D12 device through the proxy. The results go to `out\AnnoDescriptorFix.log`. Expected: the second `Patch sites:` line says `found` for every group (the first one is for rundll32 itself and says `NOT FOUND`), then the values written, then `Self-test result: 19 value(s) changed`.
 
 ## Install
 
 Copy `out\d3d12.dll` and `out\AnnoDescriptorFix.ini` into `...\Anno 1800\Bin\Win64\`, then start the game. For the DX12 parts, `Documents\Anno 1800\config\engine.ini` must say `"DeviceType": "DX12"`.
 
-Check `Bin\Win64\AnnoDescriptorFix.log`: it should list `terrain mesh cache budget: 30 MB -> 512 MB`, the upload rings, then `Done: N value(s) changed in memory.`
+Check `Bin\Win64\AnnoDescriptorFix.log`: it should list `terrain mesh cache budget: 30 MB -> 512 MB`, the page cache, the upload rings, then `Done: N value(s) changed in memory.`
 
 ## Uninstall
 
 Delete `d3d12.dll`, `AnnoDescriptorFix.ini` and `AnnoDescriptorFix.log` from `Bin\Win64`.
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `src\` | `dllmain.cpp` (the fix), `stubs.asm` and `exports.def` (forwarding to the real `d3d12.dll`) |
+| `build.bat` | Builds `out\d3d12.dll` |
+| `AnnoDescriptorFix.ini` | Default settings; copied to `out\` by the build |
+| `out\` | The current build. Only the DLL and the ini are tracked |
+| `tools\exe_analysis\` | Scripts the patch sites were found with; see `tools\README.md` for how to update the fix after a game patch |
+| `tools\stress_test_mod\` | Generator for the 20-session stress-test mod |
+| `backup_v1.3.0\` | Source, settings and DLL of 1.3.0, from before the project was in git |
+
+## Version history
+
+- **1.4.2** `TerrainMeshCacheMB` may be set below the game's value, to force the cache to overflow as a test. No other change.
+- **1.4.1** Streamed terrain page cache budget (blurry terrain with many sessions); log line for it; removed two per-frame counters from the log that read as zero.
+- **1.4.0** Terrain mesh cache budget (the flicker); DX12 upload rings; shadow cull buffers reduced; `ShadowCascadeCulling` back to 1.
+- **1.3.0** `ShadowCascadeCulling=0` by default (made flicker worse); log appends.
+- **1.2.0** Baked terrain texture cache scale; prop culler multiplier; diagnostics.
+- **1.1.0** Shadow culler capacities.
+- **1.0.0** Descriptor pools.
 
 ## Caveats
 
@@ -130,5 +193,4 @@ Delete `d3d12.dll`, `AnnoDescriptorFix.ini` and `AnnoDescriptorFix.log` from `Bi
 - Only the build listed above is patched. After a game update the DLL does nothing until the sites are updated.
 - Another tool that also ships a `d3d12.dll` in `Bin\Win64` would conflict. ReShade usually uses `dxgi.dll`, which is fine.
 - The real DLL's data export `D3D12DeviceRemovedExtendedData` (ordinal 108) is replaced by a placeholder. The game doesn't use it.
-- Extra memory at the defaults: up to about 900 MB of video memory for terrain meshes (only as far as the cache fills), about 1.2 GB of system memory for the upload rings in DX12, about 16 MB per render context for CPU descriptors.
-- `backup_v1.3.0\` holds the previous source, settings and DLL.
+- Extra memory at the defaults, all of it only as far as the caches actually fill: up to about 900 MB of video memory for terrain meshes (in practice bounded by the 2,000-node limit) and up to 1 GB for streamed terrain pages; in DX12 about 1.2 GB of system memory for the upload rings and about 16 MB per render context for CPU descriptors.
