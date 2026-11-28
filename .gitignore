@@ -1,7 +1,7 @@
 # Visual Studio workspace cache (tens of MB, machine specific)
 .vs/
 
-# Build intermediates and the self-test log. out/d3d12.dll and out/AnnoDescriptorFix.ini stay tracked
+# Build intermediates and the self-test log. out/d3d12.dll and out/d3d12_Anno1800DLLFlickerFix.ini stay tracked
 # so the repository always holds a ready-to-copy build.
 out/*.obj
 out/*.exp

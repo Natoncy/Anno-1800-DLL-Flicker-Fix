@@ -4,7 +4,7 @@ Raises fixed-size limits in Anno 1800's renderer that cause terrain and shadow f
 
 Supported: Anno 1800 build 2024-11-11 (v18.4.1412158). The terrain and shadow changes apply in DX11 and DX12, the pool and upload-ring changes only in DX12. The game creates a D3D12 device at startup in both modes, so the DLL loads either way. The DLL writes no files.
 
-## Status (2026-11-19): final, 1.6.0
+## Status (2026-11-20): 1.6.1, DX12 graphics bugs under investigation
 
 **Blurry island terrain with about 30 sessions loaded is fixed by 1.5.0 and later** (DX11, confirmed in game on 2026-11-19). The last diagnostic run showed the terrain node textures (item 7) at 872 MB in use against the game's limit of 80 MB, and the game's texture streaming budget (item 8) at 3,145 MB with 2,647 MB resident, above the game's own threshold for dropping detail (2,097 MB). Which of the two removed the blur was not separated; both stay on.
 
@@ -15,6 +15,15 @@ Flicker, the original reason for this DLL:
 - **The September flicker** (DX12, a different save) that started this project has not been reproduced since, so none of the changes could be checked against it.
 - The explanations below come from reading the game's code. They describe real limits, but that any of them causes visible flicker is not shown. For the terrain mesh cache the measurements speak against it: see section 1.
 - 1.5.1 to 1.5.3 removed the log, the diagnostics, the test-only settings and the `Enabled` switch. 1.6.0 fixes every value in the DLL except the texture streaming budget, which now follows the graphics card: a third of its own memory, 8,046 MB on the test machine's 24 GB card instead of the fixed 8,192 that removed the blur.
+
+**Open (2026-11-20): two graphics bugs in DX12 with 1.6.0** (RTX 4090, not seen in DX11):
+
+- the sea over an island's square area is darker than the open sea, with a sharp straight edge where the island area ends;
+- thin dark lines on a regular diagonal grid across the island terrain.
+
+The ocean shader (`water_ocean.fx`) blends in the sea floor seen through the water, and only island areas have a sea floor. A darker island area therefore means the island's underwater terrain is drawn too dark. The grid lines are most likely terrain node borders. Both point at terrain textures, but which change causes them (if any: the same save has not been checked in DX12 without the DLL) is not known. The game log of that run has no pool overflow (`Increase the size of ...`). Its three `CTexture12::CreateViews: CreateShaderResourceView failed!` errors each follow a texture missing from a mod, and are not the cause.
+
+1.6.1 adds `Skip=` (see Settings) so the cause can be narrowed down in game without rebuilding.
 
 ## What it changes
 
@@ -135,11 +144,28 @@ Since 1.6.0 the budget is a third of the own memory of the largest graphics card
 
 ## Settings
 
-`AnnoDescriptorFix.ini` next to the DLL is optional and has one key:
+`d3d12_Anno1800DLLFlickerFix.ini` next to the DLL is optional and has two keys:
 
 | Key | Default | Meaning |
 |---|---:|---|
 | `TextureBudgetMB` | 0 | Texture streaming budget in MB. 0 = automatic, a third of the graphics card's own memory. Only ever raised above the game's own value. Max 65536 |
+| `Skip` | empty | Diagnostics only. Groups of changes to leave as the game has them, comma separated (see below). Empty = everything on |
+
+`Skip` groups (the numbers refer to "What it changes"):
+
+| Name | Leaves to the game |
+|---|---|
+| `descriptors` | 6: CPU descriptor pool, shader-visible heap and the permanent / per-frame split (DX12) |
+| `upload` | 3: upload rings (DX12) |
+| `shadowcull` | 5: model and prop shadow culling capacities |
+| `meshcache` | 1: terrain mesh cache |
+| `pagecache` | 2: streamed terrain page cache |
+| `bakedcache` | 4: baked terrain texture cache (the hook is not installed) |
+| `nodecache` | 7: terrain node texture limit |
+| `texturebudget` | 8: texture streaming budget (the hook is not installed) |
+| `dx12` | `descriptors` and `upload` |
+| `terrain` | `meshcache`, `pagecache`, `bakedcache`, `nodecache`, `texturebudget` |
+| `all` | everything: the DLL only forwards to the real `d3d12.dll` |
 
 Everything else is fixed in the DLL since 1.6.0:
 
@@ -156,7 +182,7 @@ Everything else is fixed in the DLL since 1.6.0:
 
 ## Build
 
-Needs Visual Studio with the C++ x64 tools. Run `build.bat`. The output is `out\d3d12.dll` and `out\AnnoDescriptorFix.ini`.
+Needs Visual Studio with the C++ x64 tools. Run `build.bat`. The output is `out\d3d12.dll` and `out\d3d12_Anno1800DLLFlickerFix.ini`.
 
 ## Self-test (optional, doesn't start the game)
 
@@ -164,17 +190,17 @@ Needs Visual Studio with the C++ x64 tools. Run `build.bat`. The output is `out\
 rundll32.exe out\d3d12.dll,SelfTest "F:\SteamLibrary\steamapps\common\Anno 1800\Bin\Win64\Anno1800.exe"
 ```
 
-Call it as `SelfTest`, not `SelfTestW`: rundll32 only passes a Unicode path when it finds the `W` variant itself. It maps the exe read-only (it doesn't run it), checks and patches that private copy, and creates a real D3D12 device through the proxy. The results go to `out\AnnoDescriptorFix.log`. Expected: the second `Patch sites:` line says `found` for every group (the first one is for rundll32 itself and says `NOT FOUND`), then the values written, then `Self-test result: 21 value(s) changed` and two hook sites, `terrain texture cache setup` and `texture streaming budget`.
+Call it as `SelfTest`, not `SelfTestW`: rundll32 only passes a Unicode path when it finds the `W` variant itself. It maps the exe read-only (it doesn't run it), checks and patches that private copy, and creates a real D3D12 device through the proxy. The results go to `out\AnnoDescriptorFix.log`. Expected: the second `Patch sites:` line says `found` for every group (the first one is for rundll32 itself and says `NOT FOUND`), then the values written, then `Self-test result: 21 value(s) changed` and two hook sites, `terrain texture cache setup` and `texture streaming budget`. The self-test reads `Skip` from `out\d3d12_Anno1800DLLFlickerFix.ini`; with groups skipped it logs them and changes fewer values (`Skip=all`: 0 and no hooks).
 
 ## Install
 
-Copy `out\d3d12.dll` into `...\Anno 1800\Bin\Win64\`, then start the game. `out\AnnoDescriptorFix.ini` is only needed to override the texture budget. For the DX12 parts, `Documents\Anno 1800\config\engine.ini` must say `"DeviceType": "DX12"`.
+Copy `out\d3d12.dll` into `...\Anno 1800\Bin\Win64\`, then start the game. `out\d3d12_Anno1800DLLFlickerFix.ini` is only needed to override the texture budget. For the DX12 parts, `Documents\Anno 1800\config\engine.ini` must say `"DeviceType": "DX12"`.
 
 The DLL writes no log in the game. To check that the patch sites match your build, run the self-test above: it writes `out\AnnoDescriptorFix.log` next to the DLL it was run from.
 
 ## Uninstall
 
-Delete `d3d12.dll` and `AnnoDescriptorFix.ini` from `Bin\Win64` (and `AnnoDescriptorFix.log`, left there by versions before 1.5.1).
+Delete `d3d12.dll` and `d3d12_Anno1800DLLFlickerFix.ini` from `Bin\Win64` (and `AnnoDescriptorFix.ini`, the settings file of versions before 1.6.1, and `AnnoDescriptorFix.log`, left there by versions before 1.5.1).
 
 ## Repository layout
 
@@ -182,13 +208,14 @@ Delete `d3d12.dll` and `AnnoDescriptorFix.ini` from `Bin\Win64` (and `AnnoDescri
 |---|---|
 | `src\` | `dllmain.cpp` (the fix), `stubs.asm` and `exports.def` (forwarding to the real `d3d12.dll`) |
 | `build.bat` | Builds `out\d3d12.dll` |
-| `AnnoDescriptorFix.ini` | Optional settings file (texture budget override); copied to `out\` by the build |
+| `d3d12_Anno1800DLLFlickerFix.ini` | Optional settings file (texture budget override); copied to `out\` by the build |
 | `out\` | The current build. Only the DLL and the ini are tracked |
 | `tools\exe_analysis\` | Scripts the patch sites were found with; see `tools\README.md` for how to update the fix after a game patch |
 | `backup_v1.3.0\` | Source, settings and DLL of 1.3.0, from before the project was in git |
 
 ## Version history
 
+- **1.6.1** `Skip=` in the ini, to switch groups of changes off while looking for the cause of the DX12 graphics bugs (darker sea over island areas, dark grid lines on the terrain). With `Skip` empty the game changes are identical to 1.6.0. The settings file is now `d3d12_Anno1800DLLFlickerFix.ini` with the section `[Anno1800DLLFlickerFix]` (was `AnnoDescriptorFix.ini` with `[AnnoDescriptorFix]`, which is no longer read).
 - **1.6.0** Final. All values fixed in the DLL; the ini keeps only `TextureBudgetMB`, which now defaults to automatic (a third of the largest graphics card's own memory, read through DXGI). Other game changes identical to 1.5.3.
 - **1.5.3** `Enabled` removed: the fix is always on; to switch it off, remove `d3d12.dll`. Game changes identical to 1.5.2.
 - **1.5.2** Test-only settings removed: `ShadowCascadeCulling` with its two hooks, and `TerrainMeshCacheMB` below the game's 30 MB (1.4.2). Game changes identical to 1.5.1.

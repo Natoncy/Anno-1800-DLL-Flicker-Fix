@@ -23,5 +23,5 @@ if not exist out mkdir out
 ml64 /nologo /c /Fo out\stubs.obj src\stubs.asm || exit /b 1
 cl /nologo /O2 /MT /W4 /EHsc /GS /DUNICODE /D_UNICODE /Fo:out\ /c src\dllmain.cpp || exit /b 1
 link /nologo /DLL /MACHINE:X64 /DEF:src\exports.def /OUT:out\d3d12.dll out\dllmain.obj out\stubs.obj kernel32.lib user32.lib dxgi.lib || exit /b 1
-copy /y AnnoDescriptorFix.ini out\ >nul
+copy /y d3d12_Anno1800DLLFlickerFix.ini out\ >nul
 echo Built out\d3d12.dll

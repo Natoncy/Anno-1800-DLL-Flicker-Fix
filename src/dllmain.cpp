@@ -43,7 +43,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FIX_VERSION "1.6.0"
+#define FIX_VERSION "1.6.1"
 
 // ---------------------------------------------------------------------------------------------------------
 // Forwarding table for the real System32\d3d12.dll. stubs.asm jumps through g_real; indices must match.
@@ -103,7 +103,33 @@ static const char* const kExportNames[kExportCount] = {
 
 // ---------------------------------------------------------------------------------------------------------
 // Settings. All fixed, except the texture streaming budget, which follows the graphics card and can be
-// overridden with TextureBudgetMB in AnnoDescriptorFix.ini next to the DLL (the file is optional).
+// overridden with TextureBudgetMB in d3d12_Anno1800DLLFlickerFix.ini next to the DLL (the file is optional).
+// Skip= in the ini leaves whole groups of changes to the game, to find out which one causes a problem.
+
+enum SkipGroup : UINT {
+    kSkipDescriptors = 1u << 0,   // DX12 descriptor pools (CPU pool, shader-visible heap, permanent/transient split)
+    kSkipUpload = 1u << 1,        // DX12 upload rings
+    kSkipShadowCull = 1u << 2,    // model and prop shadow culling capacities
+    kSkipMeshCache = 1u << 3,     // terrain mesh cache budget
+    kSkipPageCache = 1u << 4,     // streamed terrain page cache budget
+    kSkipBakedCache = 1u << 5,    // baked terrain texture cache slices (hook)
+    kSkipNodeCache = 1u << 6,     // terrain node texture limit
+    kSkipTextureBudget = 1u << 7, // texture streaming budget (hook)
+    kSkipAll = (1u << 8) - 1,
+};
+
+struct SkipName {
+    const wchar_t* name;
+    UINT bits;
+};
+static const SkipName kSkipNames[] = {
+    {L"descriptors", kSkipDescriptors}, {L"upload", kSkipUpload},       {L"shadowcull", kSkipShadowCull},
+    {L"meshcache", kSkipMeshCache},     {L"pagecache", kSkipPageCache}, {L"bakedcache", kSkipBakedCache},
+    {L"nodecache", kSkipNodeCache},     {L"texturebudget", kSkipTextureBudget},
+    {L"dx12", kSkipDescriptors | kSkipUpload},
+    {L"terrain", kSkipMeshCache | kSkipPageCache | kSkipBakedCache | kSkipNodeCache | kSkipTextureBudget},
+    {L"all", kSkipAll},
+};
 
 struct Config {
     UINT cpuPoolSize = 524288;          // game default 65536
@@ -119,9 +145,16 @@ struct Config {
     UINT terrainNodeCacheMB = 1600;     // per-node terrain textures of all loaded islands; game: 80, 0 = leave
     UINT textureBudgetMB = 0;           // texture streaming budget in MB; 0 = a third of the graphics card's own memory
     float uploadPoolScale = 2.0f;       // DX12 per-context upload rings, 1 = game default
+    UINT skip = 0;                      // SkipGroup bits: groups left as the game has them
+    wchar_t skipText[256] = {};         // Skip= as written in the ini, for the self-test log
 };
 
 static Config g_cfg;
+
+static bool Enabled(UINT group)
+{
+    return (g_cfg.skip & group) == 0;
+}
 static HMODULE g_self;
 static wchar_t g_dir[MAX_PATH];
 
@@ -160,11 +193,23 @@ static void LoadConfig()
         slash[1] = 0;
 
     wchar_t ini[MAX_PATH];
-    swprintf_s(ini, L"%sAnnoDescriptorFix.ini", g_dir);
+    swprintf_s(ini, L"%sd3d12_Anno1800DLLFlickerFix.ini", g_dir);
     // 64-bit fields in the game; 64 GB is only a sanity cap.
-    g_cfg.textureBudgetMB = GetPrivateProfileIntW(L"AnnoDescriptorFix", L"TextureBudgetMB", 0, ini);
+    g_cfg.textureBudgetMB = GetPrivateProfileIntW(L"Anno1800DLLFlickerFix", L"TextureBudgetMB", 0, ini);
     if (g_cfg.textureBudgetMB > 65536)
         g_cfg.textureBudgetMB = 65536;
+
+    // Skip=name[,name...]: comma, space or semicolon separated, case-insensitive. Unknown names are ignored.
+    GetPrivateProfileStringW(L"Anno1800DLLFlickerFix", L"Skip", L"", g_cfg.skipText, _countof(g_cfg.skipText), ini);
+    wchar_t buf[_countof(g_cfg.skipText)];
+    wcscpy_s(buf, g_cfg.skipText);
+    wchar_t* next = nullptr;
+    for (wchar_t* tok = wcstok_s(buf, L", ;\t", &next); tok; tok = wcstok_s(nullptr, L", ;\t", &next)) {
+        for (const SkipName& s : kSkipNames) {
+            if (_wcsicmp(tok, s.name) == 0)
+                g_cfg.skip |= s.bits;
+        }
+    }
 }
 
 // The game never writes a log. Only the offline self-test does: out\AnnoDescriptorFix.log next to the DLL,
@@ -498,11 +543,18 @@ static int ApplyPatches(BYTE* base, ID3D12Device* dev)
         pageOk ? "found" : "NOT FOUND", nodeOk ? "found" : "NOT FOUND", uploadOk ? "found" : "NOT FOUND");
     if (!cpuOk && !heapOk && !modelCullOk && !propCullOk && !meshOk && !pageOk && !nodeOk && !uploadOk) {
         Log("This is not the supported Anno1800.exe build (2024-11-11, v18.4). Nothing was changed.");
-        return 0;
+        return -1;
+    }
+    if (g_cfg.skip) {
+        Log("Skip=%ls: left to the game:%s%s%s%s%s%s%s%s", g_cfg.skipText, Enabled(kSkipDescriptors) ? "" : " descriptors",
+            Enabled(kSkipUpload) ? "" : " upload", Enabled(kSkipShadowCull) ? "" : " shadowcull",
+            Enabled(kSkipMeshCache) ? "" : " meshcache", Enabled(kSkipPageCache) ? "" : " pagecache",
+            Enabled(kSkipBakedCache) ? "" : " bakedcache", Enabled(kSkipNodeCache) ? "" : " nodecache",
+            Enabled(kSkipTextureBudget) ? "" : " texturebudget");
     }
 
     int patched = 0;
-    if (meshOk && g_cfg.terrainMeshCacheMB > (kMeshCacheBudget.original >> 20)) {
+    if (meshOk && Enabled(kSkipMeshCache) && g_cfg.terrainMeshCacheMB > (kMeshCacheBudget.original >> 20)) {
         Log("Terrain mesh cache:");
         const UINT bytes = g_cfg.terrainMeshCacheMB << 20;
         if (WriteMeshBudget(base, kMeshCacheBudget, bytes)) {
@@ -510,7 +562,7 @@ static int ApplyPatches(BYTE* base, ID3D12Device* dev)
             ++patched;
         }
     }
-    if (pageOk && g_cfg.terrainPageCacheMB > (kPageCacheBudget.original >> 20)) {
+    if (pageOk && Enabled(kSkipPageCache) && g_cfg.terrainPageCacheMB > (kPageCacheBudget.original >> 20)) {
         Log("Terrain page cache (%u MB -> %u MB):", kPageCacheBudget.original >> 20, g_cfg.terrainPageCacheMB);
         const UINT bytes = g_cfg.terrainPageCacheMB << 20;
         if (WriteImm(base, kPageCacheBudget, bytes)) {
@@ -518,7 +570,7 @@ static int ApplyPatches(BYTE* base, ID3D12Device* dev)
             ++patched;
         }
     }
-    if (nodeOk && g_cfg.terrainNodeCacheMB) {
+    if (nodeOk && Enabled(kSkipNodeCache) && g_cfg.terrainNodeCacheMB) {
         Log("Terrain node textures (%u MB -> %u MB):", kNodeCacheLimit1.original >> 20, g_cfg.terrainNodeCacheMB);
         const UINT bytes = g_cfg.terrainNodeCacheMB << 20;
         const int done = (int)WriteImm(base, kNodeCacheLimit1, bytes) + (int)WriteImm(base, kNodeCacheLimit2, bytes);
@@ -527,8 +579,9 @@ static int ApplyPatches(BYTE* base, ID3D12Device* dev)
         patched += done;
     }
     // Applied by a hook on the function that computes it (installed with the other hooks).
-    g_textureBudgetBytes = g_cfg.textureBudgetMB ? (UINT64)g_cfg.textureBudgetMB << 20 : AutoTextureBudget();
-    if (uploadOk && g_cfg.uploadPoolScale > 1.0f) {
+    if (Enabled(kSkipTextureBudget))
+        g_textureBudgetBytes = g_cfg.textureBudgetMB ? (UINT64)g_cfg.textureBudgetMB << 20 : AutoTextureBudget();
+    if (uploadOk && Enabled(kSkipUpload) && g_cfg.uploadPoolScale > 1.0f) {
         Log("Upload rings (DX12 only):");
         for (const PatchSite* s : kUploadSites) {
             // Ring positions are 32-bit; 1 GB per ring keeps head + used far below 4 GB. Whole megabytes.
@@ -540,14 +593,14 @@ static int ApplyPatches(BYTE* base, ID3D12Device* dev)
                 patched += WriteImm(base, *s, value);
         }
     }
-    if (modelCullOk) {
+    if (modelCullOk && Enabled(kSkipShadowCull)) {
         Log("Shadow culling capacities:");
         if (g_cfg.modelCullObjects > kModelCullObjects.original)
             patched += WriteImm(base, kModelCullObjects, g_cfg.modelCullObjects);
         if (g_cfg.modelCullBatches > kModelCullBatches.original)
             patched += WriteImm(base, kModelCullBatches, g_cfg.modelCullBatches);
     }
-    if (propCullOk && g_cfg.propCullMultiplier > 1) {
+    if (propCullOk && Enabled(kSkipShadowCull) && g_cfg.propCullMultiplier > 1) {
         patched += WriteFlagTrue(base, kPropCullCall1);
         patched += WriteFlagTrue(base, kPropCullCall2);
         if (g_cfg.propCullMultiplier > 2) {
@@ -557,10 +610,10 @@ static int ApplyPatches(BYTE* base, ID3D12Device* dev)
         }
     }
 
-    if (cpuOk && g_cfg.cpuPoolSize > kCpuPool.original)
+    if (cpuOk && Enabled(kSkipDescriptors) && g_cfg.cpuPoolSize > kCpuPool.original)
         patched += WriteImm(base, kCpuPool, g_cfg.cpuPoolSize);
 
-    if (heapOk) {
+    if (heapOk && Enabled(kSkipDescriptors)) {
         UINT extra = (g_cfg.permanentExtra >= g_cfg.minPermanentExtra) ? ProbeHeapExtra(dev, g_cfg.permanentExtra, g_cfg.minPermanentExtra) : 0;
         if (extra) {
             Log("Growing the shader-visible heap by %u (per-frame slices move up automatically):", extra);
@@ -713,7 +766,7 @@ static void InstallHooks(BYTE* base)
     if (!size)
         return;
     g_gameBase = base;
-    if (g_cfg.terrainCacheScale > 1.0f)
+    if (g_cfg.terrainCacheScale > 1.0f && Enabled(kSkipBakedCache))
         InstallDetour(base, size, kTerrainCacheHook, reinterpret_cast<void*>(&TerrainCacheHook), reinterpret_cast<void**>(&g_terrainCacheOrig));
     if (g_textureBudgetBytes) {
         InstallDetour(base, size, kTextureBudgetHook, reinterpret_cast<void*>(&TextureBudgetHook), reinterpret_cast<void**>(&g_textureBudgetOrig));
@@ -741,9 +794,10 @@ static void OnDeviceCreated(IUnknown* unknown)
     Log("D3D12 device created by %ls, applying fix", exe);
     BYTE* base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
     int n = ApplyPatches(base, dev);
-    Log("Done: %d value(s) changed in memory.", n);
+    Log("Done: %d value(s) changed in memory.", n < 0 ? 0 : n);
 
-    if (n > 0 || g_textureBudgetBytes) {
+    // -1: unsupported build. The hooks check their own signatures, but are left out there as well.
+    if (n >= 0) {
         Log("Installing hooks:");
         InstallHooks(base);
     }
@@ -786,10 +840,10 @@ extern "C" void CALLBACK SelfTestW(HWND, HINSTANCE, LPWSTR cmdLine, int)
     Log("Settings: TerrainNodeCacheMB=%u TextureBudgetMB=%u TerrainMeshCacheMB=%u TerrainPageCacheMB=%u "
         "TerrainCacheScale=%.2f UploadPoolScale=%.2f ModelShadowCullObjects=%u ModelShadowCullBatches=%u "
         "PropShadowCullMultiplier=%u CpuPoolSize=%u PermanentPoolExtra=%u MinPermanentPoolExtra=%u "
-        "TransientToPermanent=%u",
+        "TransientToPermanent=%u Skip=%ls",
         g_cfg.terrainNodeCacheMB, g_cfg.textureBudgetMB, g_cfg.terrainMeshCacheMB, g_cfg.terrainPageCacheMB,
         g_cfg.terrainCacheScale, g_cfg.uploadPoolScale, g_cfg.modelCullObjects, g_cfg.modelCullBatches, g_cfg.propCullMultiplier,
-        g_cfg.cpuPoolSize, g_cfg.permanentExtra, g_cfg.minPermanentExtra, g_cfg.transientToPermanent);
+        g_cfg.cpuPoolSize, g_cfg.permanentExtra, g_cfg.minPermanentExtra, g_cfg.transientToPermanent, g_cfg.skipText);
 
     ID3D12Device* dev = nullptr;
     HRESULT hr = Proxy_D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev));
@@ -802,11 +856,13 @@ extern "C" void CALLBACK SelfTestW(HWND, HINSTANCE, LPWSTR cmdLine, int)
         BYTE* base = reinterpret_cast<BYTE*>(reinterpret_cast<ULONG_PTR>(image) & ~static_cast<ULONG_PTR>(3));
         Log("Mapped image at %p (size 0x%lX); applying patches to this private copy:", base, ImageSize(base));
         int n = ApplyPatches(base, dev);
-        Log("Self-test result: %d value(s) changed. Hook sites (installed on the mapped copy, never executed):", n);
+        Log("Self-test result: %d value(s) changed. Hook sites (installed on the mapped copy, never executed):", n < 0 ? 0 : n);
         const DWORD size = ImageSize(base);
         void* unused = nullptr;
-        InstallDetour(base, size, kTerrainCacheHook, reinterpret_cast<void*>(&TerrainCacheHook), &unused);
-        InstallDetour(base, size, kTextureBudgetHook, reinterpret_cast<void*>(&TextureBudgetHook), &unused);
+        if (Enabled(kSkipBakedCache))
+            InstallDetour(base, size, kTerrainCacheHook, reinterpret_cast<void*>(&TerrainCacheHook), &unused);
+        if (Enabled(kSkipTextureBudget))
+            InstallDetour(base, size, kTextureBudgetHook, reinterpret_cast<void*>(&TextureBudgetHook), &unused);
         FreeLibrary(image);
     }
     if (dev)
